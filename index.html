@@ -51,6 +51,13 @@
   .barra { height: 12px; background: #ddd; border-radius: 6px; overflow: hidden; margin: 8px 0; }
   .barra div { height: 100%; width: 0; background: #2f5a47; transition: width .2s; }
   .bigbtn:disabled { opacity: .45; }
+  #dlg { position: fixed; inset: 0; z-index: 3000; background: #0008; display: flex; align-items: center; justify-content: center; padding: 20px; }
+  #dlg .box { background: #fff; color: #222; border-radius: 14px; padding: 16px; width: 100%; max-width: 380px; box-shadow: 0 8px 30px #0006; }
+  #dlgTxt { margin: 0 0 12px; white-space: pre-line; }
+  #dlgIn { width: 100%; padding: 10px; font-size: 1rem; border: 1px solid #bbb; border-radius: 8px; margin-bottom: 12px; }
+  #dlg .bts { display: flex; gap: 8px; justify-content: flex-end; }
+  #dlg .bts button { border: 0; border-radius: 8px; padding: 10px 18px; font-weight: 600; font-size: .95rem; background: #2f5a47; color: #fff; }
+  #dlg .bts button.sec { background: #9e9e9e; }
 </style>
 </head>
 <body>
@@ -88,6 +95,8 @@
   <div id="panelBody"></div>
 </div>
 <input type="file" id="fileGpx" accept=".gpx,application/gpx+xml" class="hide" onchange="importarGPX(this)">
+<div id="dlg" class="hide"><div class="box"><p id="dlgTxt"></p><input id="dlgIn" class="hide" type="text">
+  <div class="bts"><button id="dlgNo" class="sec">Cancelar</button><button id="dlgSi">Aceptar</button></div></div></div>
 
 <script>
 // ---------- Utilidades ----------
@@ -101,6 +110,26 @@ function dist(a, b) { // [lat, lon] -> metros (haversine)
 const fmtKm = m => (m / 1000).toFixed(2).replace('.', ',');
 const fmtT = ms => { const s = Math.max(0, Math.floor(ms / 1000)); return `${Math.floor(s / 3600)}:${String(Math.floor(s / 60) % 60).padStart(2, '0')}:${String(s % 60).padStart(2, '0')}`; };
 const esc = s => String(s).replace(/[<>&"']/g, c => ({ '<': '&lt;', '>': '&gt;', '&': '&amp;', '"': '&quot;', "'": '&apos;' }[c]));
+
+// Diálogos propios: algunos navegadores (los integrados en otras apps) bloquean alert/confirm/prompt
+// y entonces la acción se paraba sin avisar.
+function dialogo(texto, { entrada = null, cancelar = true } = {}) {
+  return new Promise(res => {
+    const d = $('#dlg'), inp = $('#dlgIn'), si = $('#dlgSi'), no = $('#dlgNo');
+    $('#dlgTxt').textContent = texto;
+    inp.classList.toggle('hide', entrada === null); inp.value = entrada ?? '';
+    no.classList.toggle('hide', !cancelar);
+    const fin = v => { d.classList.add('hide'); si.onclick = no.onclick = inp.onkeydown = null; res(v); };
+    si.onclick = () => fin(entrada === null ? true : inp.value);
+    no.onclick = () => fin(entrada === null ? false : null);
+    inp.onkeydown = e => { if (e.key === 'Enter') si.click(); };
+    d.classList.remove('hide');
+    if (entrada !== null) { inp.focus(); inp.select(); } else si.focus();
+  });
+}
+const aviso = t => dialogo(t, { cancelar: false });
+const confirmar = t => dialogo(t);
+const pedir = (t, valor) => dialogo(t, { entrada: valor });
 
 function calcStats(pts) { // pts: [lat, lon, ele|null, t|null]
   let d = 0, up = 0, down = 0, ref = null, min = Infinity, max = -Infinity;
@@ -121,7 +150,7 @@ function calcStats(pts) { // pts: [lat, lon, ele|null, t|null]
 const cargarRutas = () => JSON.parse(localStorage.getItem('rutas') || '[]');
 function guardarRutas(rs) {
   try { localStorage.setItem('rutas', JSON.stringify(rs)); return true; }
-  catch (e) { alert('No hay espacio para guardar. Exporta y borra rutas antiguas.'); return false; }
+  catch (e) { aviso('No hay espacio para guardar. Exporta y borra rutas antiguas.'); return false; }
 }
 
 // ---------- Mapa ----------
@@ -221,32 +250,33 @@ function pausar() {
   $('#btnPause').textContent = grab.pausa ? '▶ Seguir' : '⏸ Pausa';
   guardarBorrador();
 }
-function parar() {
-  if (!grab || !confirm('¿Terminar la grabación?')) return;
+async function parar() {
+  if (!grab || !(await confirmar('¿Terminar la grabación?'))) return;
   if (grab.pausa) pausar();
   if (grab.pts.length < 2) {
-    if (confirm('La ruta tiene menos de 2 puntos. ¿Descartarla?')) { descartar(); }
+    if (await confirmar('La ruta tiene menos de 2 puntos. ¿Descartarla?')) { descartar(); }
     return;
   }
   const defecto = 'Ruta ' + new Date(grab.inicio).toLocaleString('es-ES', { dateStyle: 'short', timeStyle: 'short' });
-  const nombre = prompt('Nombre de la ruta:', defecto);
-  if (nombre === null) return;
+  const nombre = await pedir('Nombre de la ruta:', defecto);
+  if (nombre === null || !grab) return;
   const s = calcStats(grab.pts);
   const ruta = { id: grab.inicio, nombre: nombre.trim() || defecto, inicio: grab.inicio, movMs: Date.now() - grab.inicio - grab.pausaMs, pts: grab.pts, wpts: grab.wpts, dist: s.dist, up: s.up, down: s.down };
   const rs = cargarRutas(); rs.unshift(ruta);
   if (!guardarRutas(rs)) return;
   descartar();
-  alert(`Guardada: ${ruta.nombre}\n${fmtKm(ruta.dist)} km · +${Math.round(ruta.up)} m`);
+  aviso(`Guardada: ${ruta.nombre}\n${fmtKm(ruta.dist)} km · +${Math.round(ruta.up)} m`);
 }
 function descartar() {
   grab = null; localStorage.removeItem('borrador');
   modoGrabando(false); pintarStats();
 }
-function marcarPunto() {
-  if (!ultimaPos) return alert('Aún no hay posición GPS.');
-  const n = prompt('Nombre del punto:', 'Punto ' + (grab.wpts.length + 1));
-  if (n === null) return;
-  const w = [ultimaPos.lat, ultimaPos.lon, ultimaPos.ele, Date.now(), n.trim() || 'Punto'];
+async function marcarPunto() {
+  if (!ultimaPos) return aviso('Aún no hay posición GPS.');
+  const pos = ultimaPos; // la posición del momento en que se pulsa, no la de cuando se escribe el nombre
+  const n = await pedir('Nombre del punto:', 'Punto ' + (grab.wpts.length + 1));
+  if (n === null || !grab) return;
+  const w = [pos.lat, pos.lon, pos.ele, pos.t || Date.now(), n.trim() || 'Punto'];
   grab.wpts.push(w);
   L.marker([w[0], w[1]]).bindPopup(esc(w[4])).addTo(capaWpts);
   guardarBorrador();
@@ -276,10 +306,10 @@ async function pedirWakeLock() {
 document.addEventListener('visibilitychange', () => { if (grab && document.visibilityState === 'visible') pedirWakeLock(); });
 
 // Recuperar una grabación interrumpida (recarga, cierre del navegador…)
-(function () {
+(async function () {
   const b = JSON.parse(localStorage.getItem('borrador') || 'null');
   if (!b || !b.pts) return;
-  if (!confirm(`Hay una grabación sin terminar (${b.pts.length} puntos). ¿Recuperarla?`)) { localStorage.removeItem('borrador'); return; }
+  if (!(await confirmar(`Hay una grabación sin terminar (${b.pts.length} puntos). ¿Recuperarla?`))) { localStorage.removeItem('borrador'); return; }
   grab = b; if (!grab.pausa) grab.pausa = Date.now();
   modoGrabando(true);
   $('#btnPause').classList.add('on'); $('#btnPause').textContent = '▶ Seguir';
@@ -377,15 +407,16 @@ function ver(id) {
   map.fitBounds(lineaVer.getBounds(), { padding: [30, 30] });
   dibujarPerfil(r);
 }
-function renombrar(id) {
+async function renombrar(id) {
+  const r0 = cargarRutas().find(x => x.id === id); if (!r0) return;
+  const n = await pedir('Nuevo nombre:', r0.nombre); if (n === null || !n.trim()) return;
   const rs = cargarRutas(), r = rs.find(x => x.id === id); if (!r) return;
-  const n = prompt('Nuevo nombre:', r.nombre); if (n === null || !n.trim()) return;
   r.nombre = n.trim(); guardarRutas(rs); abrirRutas();
 }
-function borrar(id) {
-  const rs = cargarRutas(), r = rs.find(x => x.id === id); if (!r) return;
-  if (!confirm(`¿Borrar «${r.nombre}»? No se puede deshacer (exporta el GPX antes si la quieres conservar).`)) return;
-  guardarRutas(rs.filter(x => x.id !== id));
+async function borrar(id) {
+  const r = cargarRutas().find(x => x.id === id); if (!r) return;
+  if (!(await confirmar(`¿Borrar «${r.nombre}»? No se puede deshacer (exporta el GPX antes si la quieres conservar).`))) return;
+  guardarRutas(cargarRutas().filter(x => x.id !== id));
   if (rutaSeguir && rutaSeguir.id === id) { rutaSeguir = null; lineaSeguir.setLatLngs([]); }
   abrirRutas();
 }
@@ -437,7 +468,7 @@ function importarGPX(input) {
   const rd = new FileReader();
   rd.onload = () => {
     const doc = new DOMParser().parseFromString(rd.result, 'application/xml');
-    if (doc.querySelector('parsererror')) return alert('El fichero no es un GPX válido.');
+    if (doc.querySelector('parsererror')) return aviso('El fichero no es un GPX válido.');
     const leer = el => {
       const e = el.getElementsByTagName('ele')[0], t = el.getElementsByTagName('time')[0];
       return [+el.getAttribute('lat'), +el.getAttribute('lon'), e ? +e.textContent : null, t ? Date.parse(t.textContent) || null : null];
@@ -445,7 +476,7 @@ function importarGPX(input) {
     let pts = [...doc.getElementsByTagName('trkpt')].map(leer);
     if (!pts.length) pts = [...doc.getElementsByTagName('rtept')].map(leer);
     pts = pts.filter(p => isFinite(p[0]) && isFinite(p[1]));
-    if (pts.length < 2) return alert('El GPX no tiene un track ni una ruta con puntos.');
+    if (pts.length < 2) return aviso('El GPX no tiene un track ni una ruta con puntos.');
     const wpts = [...doc.getElementsByTagName('wpt')].map(el => { const p = leer(el), n = el.getElementsByTagName('name')[0]; return [p[0], p[1], p[2], p[3], n ? n.textContent : 'Punto']; });
     const nEl = doc.querySelector('trk > name, rte > name, metadata > name');
     const s = calcStats(pts);
@@ -531,12 +562,12 @@ function estimarOffline() {
 }
 async function descargarZona() {
   if (descarga) return;
-  if (!('caches' in window)) return alert('Este navegador no permite guardar mapas.');
+  if (!('caches' in window)) return aviso('Este navegador no permite guardar mapas.');
   const capa = $('#offCapa').value, z = zonaVista(+$('#offZmax').value);
   const urls = urlsZona(z.b, z.zmin, z.zmax, OFF[capa].url);
   if (urls.length > MAX_TESELAS) return;
-  const nombre = prompt('Nombre de la zona:', 'Zona ' + (cargarZonas().length + 1));
-  if (nombre === null) return;
+  const nombre = await pedir('Nombre de la zona:', 'Zona ' + (cargarZonas().length + 1));
+  if (nombre === null || descarga) return;
   try { await navigator.storage?.persist?.(); } catch (e) {} // pide que el navegador no borre los mapas
   const cache = await caches.open('teselas');
   descarga = { cancel: false, hechas: 0, fallos: 0, bytes: 0, total: urls.length };
@@ -565,7 +596,7 @@ async function descargarZona() {
   const d = descarga; descarga = null;
   const zona = { id: Date.now(), nombre: nombre.trim() || 'Zona', capa, b: z.b, zmin: z.zmin, zmax: z.zmax, n: d.hechas - d.fallos, total: d.total, bytes: d.bytes, fallos: d.fallos, completa: !d.cancel && !d.fallos, fecha: Date.now() };
   if (d.hechas) { const zs = cargarZonas(); zs.unshift(zona); guardarZonas(zs); }
-  alert(d.sinEspacio ? 'No queda espacio en el móvil. Se ha guardado lo descargado hasta ahora.'
+  aviso(d.sinEspacio ? 'No queda espacio en el móvil. Se ha guardado lo descargado hasta ahora.'
     : d.cancel ? `Descarga cancelada. Guardadas ${zona.n} de ${d.total} teselas.`
     : `Zona «${zona.nombre}» descargada: ${zona.n} teselas, ${fmtMB(d.bytes)}` + (d.fallos ? `\n${d.fallos} teselas fallaron: vuelve a descargarla con mejor conexión.` : ''));
   if (!$('#panel').classList.contains('hide') && $('#offLista')) abrirOffline();
@@ -597,8 +628,8 @@ function verZona(id) {
 }
 async function borrarZona(id) {
   const zs = cargarZonas(), z = zs.find(x => x.id === id); if (!z) return;
-  if (!confirm(`¿Borrar la zona «${z.nombre}» (${fmtMB(z.bytes)})? Para volver a tenerla habrá que descargarla otra vez.`)) return;
-  const resto = zs.filter(x => x.id !== id);
+  if (!(await confirmar(`¿Borrar la zona «${z.nombre}» (${fmtMB(z.bytes)})? Para volver a tenerla habrá que descargarla otra vez.`))) return;
+  const resto = cargarZonas().filter(x => x.id !== id);
   const usadas = new Set(resto.flatMap(x => urlsZona(x.b, x.zmin, x.zmax, OFF[x.capa].url))); // no borrar teselas compartidas con otra zona
   const cache = await caches.open('teselas');
   for (const u of urlsZona(z.b, z.zmin, z.zmax, OFF[z.capa].url)) if (!usadas.has(u)) await cache.delete(u);

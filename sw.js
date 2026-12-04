@@ -1,7 +1,8 @@
 // Service worker de "Mis Rutas": la app funciona sin conexión y sirve los mapas descargados.
-const APP = 'app-v2';
+const APP = 'app-v3';
 const LF = 'https://unpkg.com/leaflet@1.9.4/dist/';
-const SHELL = ['./', './index.html', LF + 'leaflet.css', LF + 'leaflet.js',
+const SHELL = ['./', './index.html', './manifest.webmanifest', './icon-192.png', './icon-512.png',
+  './icon-maskable-512.png', LF + 'leaflet.css', LF + 'leaflet.js',
   LF + 'images/layers.png', LF + 'images/layers-2x.png', LF + 'images/marker-icon.png',
   LF + 'images/marker-icon-2x.png', LF + 'images/marker-shadow.png'];
 

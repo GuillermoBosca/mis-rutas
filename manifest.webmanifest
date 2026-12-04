@@ -1,0 +1,16 @@
+{
+  "name": "Mis Rutas",
+  "short_name": "Mis Rutas",
+  "description": "Graba, sigue e importa rutas GPS con mapas del IGN, también sin conexión.",
+  "lang": "es",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#1f3a2e",
+  "theme_color": "#1f3a2e",
+  "icons": [
+    { "src": "icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any" },
+    { "src": "icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any" },
+    { "src": "icon-maskable-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" }
+  ]
+}

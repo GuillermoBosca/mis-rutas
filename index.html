@@ -56,6 +56,12 @@
   .barra { height: 12px; background: #ddd; border-radius: 6px; overflow: hidden; margin: 8px 0; }
   .barra div { height: 100%; width: 0; background: #2f5a47; transition: width .2s; }
   .bigbtn:disabled { opacity: .45; }
+  .filtros { display: flex; gap: 6px; margin-bottom: 6px; }
+  .filtros input, .filtros select { flex: 1; min-width: 0; padding: 10px; font-size: 1rem; border-radius: 8px; border: 1px solid #bbb; background: #fff; }
+  #resumen { margin: 0 2px 8px; }
+  .carp { font-size: .72rem; font-weight: 600; background: #e0ebe4; color: #2f5a47; border-radius: 6px; padding: 1px 6px; margin-left: 6px; vertical-align: middle; }
+  .acc2 { display: flex; gap: 8px; }
+  .acc2 .bigbtn { margin-bottom: 0; }
   #dlg { position: fixed; inset: 0; z-index: 3000; background: #0008; display: flex; align-items: center; justify-content: center; padding: 20px; }
   #dlg .box { background: #fff; color: #222; border-radius: 14px; padding: 16px; width: 100%; max-width: 380px; box-shadow: 0 8px 30px #0006; }
   #dlgTxt { margin: 0 0 12px; white-space: pre-line; }
@@ -99,7 +105,8 @@
   <header><h2 id="panelTit">Mis rutas</h2><button onclick="cerrarPanel()">×</button></header>
   <div id="panelBody"></div>
 </div>
-<input type="file" id="fileGpx" accept=".gpx,application/gpx+xml" class="hide" onchange="importarGPX(this)">
+<input type="file" id="fileGpx" accept=".gpx,application/gpx+xml" multiple class="hide" onchange="importarGPX(this)">
+<input type="file" id="fileCopia" accept=".json,application/json" class="hide" onchange="importarCopia(this)">
 <div id="dlg" class="hide"><div class="box"><p id="dlgTxt"></p><input id="dlgIn" class="hide" type="text">
   <div class="bts"><button id="dlgNo" class="sec">Cancelar</button><button id="dlgSi">Aceptar</button></div></div></div>
 
@@ -151,12 +158,65 @@ function calcStats(pts) { // pts: [lat, lon, ele|null, t|null]
   return { dist: d, up, down, min: isFinite(min) ? min : null, max: isFinite(max) ? max : null, dur: t0 && t1 ? t1 - t0 : null };
 }
 
-// ---------- Almacenamiento ----------
-const cargarRutas = () => JSON.parse(localStorage.getItem('rutas') || '[]');
-function guardarRutas(rs) {
-  try { localStorage.setItem('rutas', JSON.stringify(rs)); return true; }
-  catch (e) { aviso('No hay espacio para guardar. Exporta y borra rutas antiguas.'); return false; }
+// ---------- Almacenamiento (IndexedDB) ----------
+// Dos almacenes: «meta» (nombre, carpeta, cifras: lo que se lista) y «pts» (la geometría, que se
+// carga solo al ver, seguir o exportar). Así caben cientos de rutas sin cargarlas todas en memoria.
+let db = null, METAS = [];
+const META_CAMPOS = ['id', 'nombre', 'carpeta', 'inicio', 'movMs', 'dist', 'up', 'down', 'importada', 'npts'];
+const req = r => new Promise((res, rej) => { r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); });
+const dbListo = new Promise((res, rej) => {
+  const r = indexedDB.open('misrutas', 1);
+  r.onupgradeneeded = () => { r.result.createObjectStore('meta', { keyPath: 'id' }); r.result.createObjectStore('pts', { keyPath: 'id' }); };
+  r.onsuccess = () => { db = r.result; res(db); };
+  r.onerror = () => rej(r.error);
+});
+function escribir(stores, fn) {
+  return new Promise((res, rej) => {
+    const t = db.transaction(stores, 'readwrite'); fn(t);
+    t.oncomplete = () => res(); t.onerror = t.onabort = () => rej(t.error);
+  });
 }
+const ordenar = () => METAS.sort((a, b) => b.id - a.id);
+function aMeta(r) {
+  const m = {}; for (const k of META_CAMPOS) if (r[k] !== undefined && r[k] !== null) m[k] = r[k];
+  if (r.pts) m.npts = r.pts.length; return m;
+}
+let ultimoId = 0;
+const nuevoId = () => (ultimoId = Math.max(Date.now(), ultimoId + 1));
+async function guardarRuta(r) { // r completa, con pts y wpts
+  await dbListo;
+  const m = aMeta(r);
+  try { await escribir(['meta', 'pts'], t => { t.objectStore('meta').put(m); t.objectStore('pts').put({ id: r.id, pts: r.pts, wpts: r.wpts || [] }); }); }
+  catch (e) {
+    aviso(e && e.name === 'QuotaExceededError' ? 'No queda espacio en el móvil. Borra rutas o mapas descargados.' : 'No se pudo guardar la ruta (' + (e && e.message) + ').');
+    return false;
+  }
+  METAS = METAS.filter(x => x.id !== r.id); METAS.push(m); ordenar();
+  return true;
+}
+const guardarMeta = m => escribir(['meta'], t => t.objectStore('meta').put(m));
+async function cargarRuta(id) {
+  const m = METAS.find(x => x.id === id); if (!m) return null;
+  const p = await req(db.transaction('pts').objectStore('pts').get(id));
+  return { ...m, pts: p ? p.pts : [], wpts: p ? p.wpts : [] };
+}
+async function borrarRutaDB(id) {
+  await escribir(['meta', 'pts'], t => { t.objectStore('meta').delete(id); t.objectStore('pts').delete(id); });
+  METAS = METAS.filter(x => x.id !== id);
+}
+// Carga la lista y trae las rutas de la versión anterior (guardadas en localStorage).
+const listo = (async () => {
+  try {
+    await dbListo;
+    METAS = await req(db.transaction('meta').objectStore('meta').getAll()); ordenar();
+    const viejas = JSON.parse(localStorage.getItem('rutas') || '[]');
+    if (viejas.length) {
+      for (const r of viejas) if (!METAS.some(m => m.id === r.id) && !(await guardarRuta(r))) return; // si falla, se conservan en localStorage
+      localStorage.removeItem('rutas');
+    }
+    try { await navigator.storage?.persist?.(); } catch (e) {} // que el navegador no borre las rutas por falta de espacio
+  } catch (e) { aviso('Este navegador no deja guardar rutas (' + (e && e.message) + ').'); }
+})();
 
 // ---------- Mapa ----------
 const ign = (srv, layer, fmt) => `https://www.ign.es/wmts/${srv}?service=WMTS&request=GetTile&version=1.0.0&format=${fmt}&layer=${layer}&style=default&tilematrixset=GoogleMapsCompatible&tilematrix={z}&tilerow={y}&tilecol={x}`;
@@ -267,8 +327,7 @@ async function parar() {
   if (nombre === null || !grab) return;
   const s = calcStats(grab.pts);
   const ruta = { id: grab.inicio, nombre: nombre.trim() || defecto, inicio: grab.inicio, movMs: Date.now() - grab.inicio - grab.pausaMs, pts: grab.pts, wpts: grab.wpts, dist: s.dist, up: s.up, down: s.down };
-  const rs = cargarRutas(); rs.unshift(ruta);
-  if (!guardarRutas(rs)) return;
+  if (!(await guardarRuta(ruta))) return;
   descartar();
   aviso(`Guardada: ${ruta.nombre}\n${fmtKm(ruta.dist)} km · +${Math.round(ruta.up)} m`);
 }
@@ -364,19 +423,25 @@ function avisar() {
     });
   } catch (e) {}
 }
-function seguir(id) {
-  const r = cargarRutas().find(x => x.id === id); if (!r) return;
+async function seguir(id) {
+  // desbloquear el audio con este toque del usuario (antes de esperar a la base de datos)
+  try { audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)(); audioCtx.resume(); } catch (e) {}
+  const r = await cargarRuta(id); if (!r) return;
   rutaSeguir = r; fueraDesde = 0; ultimoAviso = 0;
   lineaSeguir.setLatLngs(r.pts.map(p => [p[0], p[1]]));
   cerrarPanel(); map.fitBounds(lineaSeguir.getBounds(), { padding: [30, 30] });
-  // desbloquear el audio con este toque del usuario (los navegadores móviles lo exigen)
-  try { audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)(); audioCtx.resume(); } catch (e) {}
 }
 function dejarDeSeguir() { rutaSeguir = null; lineaSeguir.setLatLngs([]); $('#alerta').classList.add('hide'); abrirRutas(); }
 
 // ---------- Panel de rutas ----------
-function abrirRutas() {
-  const rs = cargarRutas(), body = $('#panelBody');
+let filtroTxt = '', filtroCarpeta = '*'; // '*' = todas, '' = sin carpeta
+const norm = s => String(s || '').toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '');
+const carpetas = () => [...new Set(METAS.map(m => m.carpeta).filter(Boolean))].sort((a, b) => a.localeCompare(b, 'es'));
+const MAX_LISTA = 100; // más tarjetas a la vez hacen lento el panel en el móvil
+
+async function abrirRutas() {
+  await listo;
+  const body = $('#panelBody');
   $('#panelTit').textContent = 'Mis rutas';
   body.innerHTML = '';
   if (avisoInstalar) {
@@ -387,31 +452,56 @@ function abrirRutas() {
   }
   const off = document.createElement('button'); off.className = 'bigbtn'; off.style.background = '#37474f';
   off.textContent = '🗺 Mapas sin conexión'; off.onclick = abrirOffline; body.appendChild(off);
-  const imp = document.createElement('button'); imp.className = 'bigbtn'; imp.textContent = '⤒ Importar GPX';
+  const imp = document.createElement('button'); imp.className = 'bigbtn'; imp.textContent = '⤒ Importar GPX (uno o varios)';
   imp.onclick = () => $('#fileGpx').click(); body.appendChild(imp);
   if (rutaSeguir) {
     const b = document.createElement('button'); b.className = 'bigbtn'; b.style.background = '#1565c0';
     b.textContent = '✕ Dejar de seguir «' + rutaSeguir.nombre + '»'; b.onclick = dejarDeSeguir; body.appendChild(b);
   }
-  if (!rs.length) { body.insertAdjacentHTML('beforeend', '<p class="vacio">Aún no hay rutas guardadas.</p>'); }
-  for (const r of rs) {
-    const d = document.createElement('div'); d.className = 'ruta';
-    const fecha = new Date(r.inicio).toLocaleString('es-ES', { dateStyle: 'medium', timeStyle: 'short' });
-    d.innerHTML = `<h3>${esc(r.nombre)}</h3><div class="meta">${fecha} · ${fmtKm(r.dist)} km · +${Math.round(r.up)} / −${Math.round(r.down)} m` +
-      (r.movMs ? ` · ${fmtT(r.movMs)}` : '') + (r.importada ? ' · importada' : '') + `</div>
-      <div class="acc"><button data-a="ver">Ver</button><button data-a="seguir">Seguir</button><button data-a="gpx">GPX</button><button data-a="ren">Renombrar</button><button data-a="del" class="del">Borrar</button></div>`;
-    d.querySelector('[data-a=ver]').onclick = () => ver(r.id);
-    d.querySelector('[data-a=seguir]').onclick = () => seguir(r.id);
-    d.querySelector('[data-a=gpx]').onclick = () => exportarGPX(r);
-    d.querySelector('[data-a=ren]').onclick = () => renombrar(r.id);
-    d.querySelector('[data-a=del]').onclick = () => borrar(r.id);
-    body.appendChild(d);
-  }
+  const cs = carpetas();
+  if (filtroCarpeta && filtroCarpeta !== '*' && !cs.includes(filtroCarpeta)) filtroCarpeta = '*';
+  body.insertAdjacentHTML('beforeend', `
+    <div class="filtros"><input id="busca" type="search" placeholder="Buscar por nombre…" autocomplete="off">
+      <select id="fCarpeta"><option value="*">Todas las carpetas</option><option value="">Sin carpeta</option>${cs.map(c => `<option value="${esc(c)}">📁 ${esc(c)}</option>`).join('')}</select></div>
+    <div id="resumen" class="nota"></div><div id="lista"></div>
+    <div class="caja"><b>Copia de seguridad</b>
+      <p class="nota">Guarda todas las rutas en un solo fichero (para pasarlas a otro móvil o guardarlas en Drive) y recupéralas desde ahí. Las que ya tengas no se duplican.</p>
+      <div class="acc2"><button class="bigbtn" id="bkExp">⤓ Guardar copia</button><button class="bigbtn" id="bkImp" style="background:#37474f">⤒ Restaurar copia</button></div></div>`);
+  $('#busca').value = filtroTxt; $('#fCarpeta').value = filtroCarpeta;
+  $('#busca').oninput = e => { filtroTxt = e.target.value; pintarLista(); };
+  $('#fCarpeta').onchange = e => { filtroCarpeta = e.target.value; pintarLista(); };
+  $('#bkExp').onclick = exportarCopia;
+  $('#bkImp').onclick = () => $('#fileCopia').click();
+  pintarLista();
   $('#panel').classList.remove('hide');
 }
+async function pintarLista() {
+  const lista = $('#lista'); if (!lista) return;
+  const q = norm(filtroTxt);
+  const rs = METAS.filter(r => (filtroCarpeta === '*' || (r.carpeta || '') === filtroCarpeta) && (!q || norm(r.nombre).includes(q)));
+  lista.innerHTML = !METAS.length ? '<p class="vacio">Aún no hay rutas guardadas.</p>' : !rs.length ? '<p class="vacio">Ninguna ruta coincide.</p>' : '';
+  for (const r of rs.slice(0, MAX_LISTA)) {
+    const d = document.createElement('div'); d.className = 'ruta';
+    const fecha = new Date(r.inicio).toLocaleString('es-ES', { dateStyle: 'medium', timeStyle: 'short' });
+    d.innerHTML = `<h3>${esc(r.nombre)}${r.carpeta ? `<span class="carp">📁 ${esc(r.carpeta)}</span>` : ''}</h3><div class="meta">${fecha} · ${fmtKm(r.dist)} km · +${Math.round(r.up)} / −${Math.round(r.down)} m` +
+      (r.movMs ? ` · ${fmtT(r.movMs)}` : '') + (r.importada ? ' · importada' : '') + `</div>
+      <div class="acc"><button data-a="ver">Ver</button><button data-a="seguir">Seguir</button><button data-a="gpx">GPX</button><button data-a="ren">Renombrar</button><button data-a="carp">Carpeta</button><button data-a="del" class="del">Borrar</button></div>`;
+    d.querySelector('[data-a=ver]').onclick = () => ver(r.id);
+    d.querySelector('[data-a=seguir]').onclick = () => seguir(r.id);
+    d.querySelector('[data-a=gpx]').onclick = async () => { const c = await cargarRuta(r.id); if (c) exportarGPX(c); };
+    d.querySelector('[data-a=ren]').onclick = () => renombrar(r.id);
+    d.querySelector('[data-a=carp]').onclick = () => moverCarpeta(r.id);
+    d.querySelector('[data-a=del]').onclick = () => borrar(r.id);
+    lista.appendChild(d);
+  }
+  if (rs.length > MAX_LISTA) lista.insertAdjacentHTML('beforeend', `<p class="nota">Se muestran ${MAX_LISTA} de ${rs.length}. Busca por nombre o elige una carpeta para ver el resto.</p>`);
+  let txt = METAS.length ? `${rs.length === METAS.length ? METAS.length + ' rutas' : rs.length + ' de ' + METAS.length + ' rutas'}` : '';
+  try { const e = await navigator.storage.estimate(); if (txt) txt += ` · espacio usado por la app: ${fmtMB(e.usage)}`; } catch (e) {}
+  if ($('#resumen')) $('#resumen').textContent = txt;
+}
 function cerrarPanel() { $('#panel').classList.add('hide'); }
-function ver(id) {
-  const r = cargarRutas().find(x => x.id === id); if (!r) return;
+async function ver(id) {
+  const r = await cargarRuta(id); if (!r) return;
   lineaVer.setLatLngs(r.pts.map(p => [p[0], p[1]]));
   if (!grab) { capaWpts.clearLayers(); (r.wpts || []).forEach(w => L.marker([w[0], w[1]]).bindPopup(esc(w[4])).addTo(capaWpts)); }
   cerrarPanel(); siguiendoMapa = false;
@@ -419,15 +509,24 @@ function ver(id) {
   dibujarPerfil(r);
 }
 async function renombrar(id) {
-  const r0 = cargarRutas().find(x => x.id === id); if (!r0) return;
-  const n = await pedir('Nuevo nombre:', r0.nombre); if (n === null || !n.trim()) return;
-  const rs = cargarRutas(), r = rs.find(x => x.id === id); if (!r) return;
-  r.nombre = n.trim(); guardarRutas(rs); abrirRutas();
+  const m = METAS.find(x => x.id === id); if (!m) return;
+  const n = await pedir('Nuevo nombre:', m.nombre); if (n === null || !n.trim()) return;
+  m.nombre = n.trim(); await guardarMeta(m);
+  if (rutaSeguir && rutaSeguir.id === id) rutaSeguir.nombre = m.nombre;
+  abrirRutas();
+}
+async function moverCarpeta(id) {
+  const m = METAS.find(x => x.id === id); if (!m) return;
+  const cs = carpetas();
+  const n = await pedir(`Carpeta para «${m.nombre}». Déjalo vacío para quitarla.` + (cs.length ? `\nCarpetas que ya tienes: ${cs.join(', ')}` : ''), m.carpeta || '');
+  if (n === null) return;
+  if (n.trim()) m.carpeta = n.trim(); else delete m.carpeta;
+  await guardarMeta(m); abrirRutas();
 }
 async function borrar(id) {
-  const r = cargarRutas().find(x => x.id === id); if (!r) return;
-  if (!(await confirmar(`¿Borrar «${r.nombre}»? No se puede deshacer (exporta el GPX antes si la quieres conservar).`))) return;
-  guardarRutas(cargarRutas().filter(x => x.id !== id));
+  const m = METAS.find(x => x.id === id); if (!m) return;
+  if (!(await confirmar(`¿Borrar «${m.nombre}»? No se puede deshacer (exporta el GPX o guarda una copia antes si la quieres conservar).`))) return;
+  await borrarRutaDB(id);
   if (rutaSeguir && rutaSeguir.id === id) { rutaSeguir = null; lineaSeguir.setLatLngs([]); }
   abrirRutas();
 }
@@ -468,34 +567,88 @@ function exportarGPX(r) {
   for (const p of r.pts)
     x += `<trkpt lat="${p[0]}" lon="${p[1]}">${p[2] != null ? `<ele>${p[2]}</ele>` : ''}${p[3] ? `<time>${iso(p[3])}</time>` : ''}</trkpt>\n`;
   x += '</trkseg></trk>\n</gpx>\n';
-  const a = document.createElement('a');
-  a.href = URL.createObjectURL(new Blob([x], { type: 'application/gpx+xml' }));
-  a.download = r.nombre.replace(/[\\/:*?"<>|]+/g, '_') + '.gpx';
-  document.body.appendChild(a); a.click(); a.remove();
-  setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+  descargarFichero(r.nombre.replace(/[\\/:*?"<>|]+/g, '_') + '.gpx', x, 'application/gpx+xml');
 }
-function importarGPX(input) {
-  const f = input.files[0]; input.value = ''; if (!f) return;
-  const rd = new FileReader();
-  rd.onload = () => {
-    const doc = new DOMParser().parseFromString(rd.result, 'application/xml');
-    if (doc.querySelector('parsererror')) return aviso('El fichero no es un GPX válido.');
-    const leer = el => {
-      const e = el.getElementsByTagName('ele')[0], t = el.getElementsByTagName('time')[0];
-      return [+el.getAttribute('lat'), +el.getAttribute('lon'), e ? +e.textContent : null, t ? Date.parse(t.textContent) || null : null];
-    };
-    let pts = [...doc.getElementsByTagName('trkpt')].map(leer);
-    if (!pts.length) pts = [...doc.getElementsByTagName('rtept')].map(leer);
-    pts = pts.filter(p => isFinite(p[0]) && isFinite(p[1]));
-    if (pts.length < 2) return aviso('El GPX no tiene un track ni una ruta con puntos.');
-    const wpts = [...doc.getElementsByTagName('wpt')].map(el => { const p = leer(el), n = el.getElementsByTagName('name')[0]; return [p[0], p[1], p[2], p[3], n ? n.textContent : 'Punto']; });
-    const nEl = doc.querySelector('trk > name, rte > name, metadata > name');
-    const s = calcStats(pts);
-    const ruta = { id: Date.now(), nombre: (nEl && nEl.textContent.trim()) || f.name.replace(/\.gpx$/i, ''), inicio: pts[0][3] || Date.now(), movMs: s.dur, pts, wpts, dist: s.dist, up: s.up, down: s.down, importada: true };
-    const rs = cargarRutas(); rs.unshift(ruta);
-    if (guardarRutas(rs)) { abrirRutas(); }
+function descargarFichero(nombre, contenido, tipo) {
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([contenido], { type: tipo }));
+  a.download = nombre;
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+}
+// Lee un GPX; devuelve la ruta o un texto con el motivo por el que no vale.
+function leerGPX(texto, nombreFich) {
+  const doc = new DOMParser().parseFromString(texto, 'application/xml');
+  if (doc.querySelector('parsererror')) return 'no es un GPX válido';
+  const leer = el => {
+    const e = el.getElementsByTagName('ele')[0], t = el.getElementsByTagName('time')[0];
+    return [+el.getAttribute('lat'), +el.getAttribute('lon'), e ? +e.textContent : null, t ? Date.parse(t.textContent) || null : null];
   };
-  rd.readAsText(f);
+  let pts = [...doc.getElementsByTagName('trkpt')].map(leer);
+  if (!pts.length) pts = [...doc.getElementsByTagName('rtept')].map(leer);
+  pts = pts.filter(p => isFinite(p[0]) && isFinite(p[1]));
+  if (pts.length < 2) return 'no tiene un track ni una ruta con puntos';
+  const wpts = [...doc.getElementsByTagName('wpt')].map(el => { const p = leer(el), n = el.getElementsByTagName('name')[0]; return [p[0], p[1], p[2], p[3], n ? n.textContent : 'Punto']; });
+  const nEl = doc.querySelector('trk > name, rte > name, metadata > name');
+  const s = calcStats(pts);
+  return { id: nuevoId(), nombre: (nEl && nEl.textContent.trim()) || nombreFich.replace(/\.gpx$/i, ''), inicio: pts[0][3] || Date.now(), movMs: s.dur, pts, wpts, dist: s.dist, up: s.up, down: s.down, importada: true };
+}
+const yaEsta = r => METAS.some(m => m.nombre === r.nombre && m.npts === r.pts.length && Math.round(m.dist) === Math.round(r.dist));
+async function importarGPX(input) {
+  const fs = [...input.files]; input.value = ''; if (!fs.length) return;
+  await listo;
+  const carpeta = filtroCarpeta && filtroCarpeta !== '*' ? filtroCarpeta : null; // si estás viendo una carpeta, van a ella
+  let ok = 0, rep = 0, ultima = null; const fallos = [];
+  for (const f of fs) {
+    const r = leerGPX(await f.text(), f.name);
+    if (typeof r === 'string') { fallos.push(`${f.name}: ${r}`); continue; }
+    if (yaEsta(r)) { rep++; continue; }
+    if (carpeta) r.carpeta = carpeta;
+    if (!(await guardarRuta(r))) break;
+    ok++; ultima = r;
+  }
+  abrirRutas();
+  if (fs.length > 1 || fallos.length || rep)
+    aviso(`Importadas: ${ok}` + (carpeta && ok ? ` (en 📁 ${carpeta})` : '') + (rep ? `\nYa las tenías: ${rep}` : '') +
+      (fallos.length ? `\nNo válidas (${fallos.length}):\n` + fallos.slice(0, 8).join('\n') + (fallos.length > 8 ? '\n…' : '') : ''));
+}
+
+// ---------- Copia de seguridad ----------
+async function exportarCopia() {
+  await listo;
+  if (!METAS.length) return aviso('No hay rutas que guardar.');
+  const geo = new Map((await req(db.transaction('pts').objectStore('pts').getAll())).map(p => [p.id, p]));
+  const rutas = METAS.map(m => ({ ...m, pts: geo.get(m.id)?.pts || [], wpts: geo.get(m.id)?.wpts || [] }));
+  const hoy = new Date().toISOString().slice(0, 10);
+  descargarFichero(`mis-rutas-copia-${hoy}.json`, JSON.stringify({ app: 'Mis Rutas', version: 1, fecha: Date.now(), rutas }), 'application/json');
+}
+const num = v => (typeof v === 'number' && isFinite(v) ? v : null);
+function limpiarRuta(r) { // lo que entra de un fichero se normaliza antes de guardarlo
+  const pts = (Array.isArray(r.pts) ? r.pts : []).filter(p => Array.isArray(p) && isFinite(p[0]) && isFinite(p[1]))
+    .map(p => [+p[0], +p[1], num(p[2]), num(p[3])]);
+  const wpts = (Array.isArray(r.wpts) ? r.wpts : []).filter(w => Array.isArray(w) && isFinite(w[0]) && isFinite(w[1]))
+    .map(w => [+w[0], +w[1], num(w[2]), num(w[3]), String(w[4] ?? 'Punto')]);
+  const s = calcStats(pts);
+  const out = { id: r.id, nombre: String(r.nombre || 'Ruta'), inicio: num(r.inicio) || r.id, movMs: num(r.movMs), pts, wpts, dist: s.dist, up: s.up, down: s.down, importada: !!r.importada };
+  if (r.carpeta) out.carpeta = String(r.carpeta);
+  return out;
+}
+async function importarCopia(input) {
+  const f = input.files[0]; input.value = ''; if (!f) return;
+  await listo;
+  let datos = null; try { datos = JSON.parse(await f.text()); } catch (e) {}
+  if (!datos || datos.app !== 'Mis Rutas' || !Array.isArray(datos.rutas)) return aviso('Ese fichero no es una copia de Mis Rutas.');
+  let nuevas = 0, ya = 0, malas = 0;
+  for (const r0 of datos.rutas) {
+    if (!r0 || typeof r0.id !== 'number') { malas++; continue; }
+    if (METAS.some(m => m.id === r0.id)) { ya++; continue; }
+    const r = limpiarRuta(r0);
+    if (r.pts.length < 2) { malas++; continue; }
+    if (!(await guardarRuta(r))) break;
+    nuevas++;
+  }
+  abrirRutas();
+  aviso(`Copia restaurada: ${nuevas} rutas nuevas` + (ya ? `\nYa las tenías: ${ya}` : '') + (malas ? `\nDañadas o vacías: ${malas}` : ''));
 }
 
 // ---------- Mapas sin conexión ----------
